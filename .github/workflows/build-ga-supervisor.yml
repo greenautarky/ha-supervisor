@@ -26,10 +26,16 @@ on:
     branches:
       - "ga/2026.10.5-wp9-1"
       - "ga/2026.10.5-wp9-3"
-  workflow_dispatch: ~
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Push the image to GHCR if every gate passes. false = dry run. A push to a branch never publishes."
+        required: false
+        default: false
+        type: boolean
 
 env:
-  GA_DEV_VERSION: "2026.10.5.5"
+  GA_DEV_VERSION: "2026.10.5.6"
   GATE_MODE: block
 
 permissions:
@@ -48,12 +54,15 @@ jobs:
       matrix:
         include:
           - arch: aarch64
+            swap_base: ghcr.io/greenautarky/aarch64-hassio-supervisor@sha256:0758e651a9897d803a88182ddee36834a1e8c3dca2b6183d3f7caf2ff9598c0c
             runner: ubuntu-24.04-arm
             platform: linux/arm64
             build_from: ghcr.io/home-assistant/base-python:3.14-alpine3.24-2026.10.3
             install_python: "false"
             wheels_stage: ga-wheels-none
           - arch: armv7
+            swap_base: ghcr.io/greenautarky/armv7-hassio-supervisor@sha256:538fb610927ec7be9714da5980f8d00f82d1bf23f5727a16ef4a8ee92d4ed219
+            swap_patches: "python3=3.14.11-r0 python3-ndbm=3.14.11-r0 python3-pycache-pyc0=3.14.11-r0 pyc=3.14.11-r0 python3-pyc=3.14.11-r0"
             runner: ubuntu-latest
             platform: linux/arm/v7
             # GA-owned Alpine 3.24 base (s6-overlay, bashio, tempio); no Python,
@@ -94,10 +103,17 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          # 2026.10.5.6 ONLY: the published 2026.10.5.5 by digest plus the orjson
+          # swap. The next version goes back to ./Dockerfile (drop this `file:` and
+          # the two swap build-args).
+          file: Dockerfile.orjson-swap
           load: true
           push: false
           platforms: ${{ matrix.platform }}
           build-args: |
+            BASE_IMAGE=${{ matrix.swap_base }}
+            WHEEL_STAGE=wheel-${{ matrix.arch }}
+            PATCHES_ARCH=${{ matrix.swap_patches }}
             BUILD_FROM=${{ matrix.build_from }}
             BUILD_VERSION=${{ env.GA_DEV_VERSION }}
             GA_INSTALL_PYTHON=${{ matrix.install_python }}
@@ -119,12 +135,22 @@ jobs:
         run: |
           docker run --rm --platform ${{ matrix.platform }} --entrypoint python3 \
             local/${{ matrix.arch }}-hassio-supervisor:scan -c "
-          import sys, brotli, certifi, cryptography, orjson, yaml, dbus_fast, ciso8601, aiohttp
+          import sys, brotli, certifi, cryptography, yaml, dbus_fast, ciso8601, aiohttp
           import supervisor.const as c
           print('python', sys.version.split()[0])
           print('supervisor', c.SUPERVISOR_VERSION)
           print('brotli', brotli.__version__, 'certifi', certifi.__version__, 'cryptography', cryptography.__version__)
           assert c.SUPERVISOR_VERSION == '${{ env.GA_DEV_VERSION }}', c.SUPERVISOR_VERSION
+          # orjson <= 3.13.0 is vulnerable and has no fixed release: the image carries
+          # the meteorjson fork and no orjson at all. The second half is the published
+          # key-cache example, run through the Supervisor's own json_loads.
+          from importlib.util import find_spec
+          assert find_spec('orjson') is None, 'orjson is installed'
+          from supervisor.utils.json import json_loads
+          json_loads(b'{\"admin\":false}')
+          got = json_loads(b'{\"group:tkim2bobgfja6gmln7n\":true}')
+          assert got == {'group:tkim2bobgfja6gmln7n': True}, got
+          print('json: meteorjson, key cache ok')
           "
 
       # Layout + START tests (2026.10.5.1 shipped green and exited 7 s after
@@ -150,7 +176,22 @@ jobs:
             --exit-code 0 --no-progress \
             local/${{ matrix.arch }}-hassio-supervisor:scan
 
+      # 2026.10.5.6 must be the published 2026.10.5.5 plus its own layers. The
+      # normal Dockerfile under this version would be a different image with the
+      # same name, so it fails here, before any push.
+      - name: Base - 2026.10.5.6 sits on the published 2026.10.5.5
+        if: env.GA_DEV_VERSION == '2026.10.5.6'
+        run: |
+          set -euo pipefail
+          docker buildx imagetools inspect "${{ matrix.swap_base }}" --format '{{json .Image}}' | jq -c '.rootfs.diff_ids' > "$RUNNER_TEMP/base.json"
+          docker image inspect local/${{ matrix.arch }}-hassio-supervisor:scan --format '{{json .RootFS.Layers}}' > "$RUNNER_TEMP/new.json"
+          jq -n -e --slurpfile b "$RUNNER_TEMP/base.json" --slurpfile n "$RUNNER_TEMP/new.json" \
+            '($b[0]|length) as $l | $l > 0 and ($n[0]|length) > $l and $n[0][:$l] == $b[0]' >/dev/null \
+            || { echo "::error::this image is not built on ${{ matrix.swap_base }}"; exit 1; }
+          echo "base layers: $(jq length "$RUNNER_TEMP/base.json"), image layers: $(jq length "$RUNNER_TEMP/new.json")"
+
       - name: Push DEV tags
+        if: github.event_name == 'workflow_dispatch' && inputs.publish
         run: |
           set -euo pipefail
           pushed=0
@@ -178,6 +219,7 @@ jobs:
       # and .4.5 were published with a zstd blob that way). Checked on what was
       # PUBLISHED, every tag this run pushed.
       - name: Layer compression - every published layer is what it declares
+        if: github.event_name == 'workflow_dispatch' && inputs.publish
         env:
           REGISTRY_USER: ${{ github.actor }}
           REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
