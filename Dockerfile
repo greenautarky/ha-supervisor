@@ -6,7 +6,7 @@ ARG BUILD_FROM=ghcr.io/home-assistant/base-python:3.14-alpine3.24-2026.10.3
 #     which carries no Python: GA_INSTALL_PYTHON=true installs it from apk.
 #   * GA_WHEELS_STAGE=ga-wheels-armv7 compiles, in a throwaway stage that
 #     carries the toolchain, every requirement that has no musllinux armv7l
-#     wheel (brotli, cryptography, orjson, PyYAML, dbus-fast, ciso8601 ...).
+#     wheel (brotli, cryptography, meteorjson, PyYAML, dbus-fast, ciso8601 ...).
 #     Only the finished wheels reach the final image.
 # aarch64/amd64 use the defaults: GA_WHEELS_STAGE=ga-wheels-none is an empty
 # directory, so their build is the upstream recipe plus the pins below.

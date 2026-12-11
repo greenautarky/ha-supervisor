@@ -1,0 +1,85 @@
+# Supervisor 2026.10.5.6 = the PUBLISHED 2026.10.5.5 image with two changes:
+#   1. orjson is replaced by meteorjson (orjson <= 3.13.0 has CVE-2026-111182,
+#      -111186, -111189, -120505, -120506 and no fixed release);
+#   2. the Alpine packages the CVE gate requires, and no others (PATCHES below).
+#
+# Why not the normal Dockerfile: it runs an unpinned `apk upgrade` and resolves
+# unpinned transitive Python packages, so a rebuild would also move packages
+# nobody asked for. Here the base is the published digest, so the
+# package diff is exactly these two changes. The normal Dockerfile carries the same
+# requirements.txt and is used again for the next regular release.
+#
+# BASE_IMAGE: the published 2026.10.5.5 of this architecture, by digest.
+# WHEEL_STAGE: PyPI has a musllinux wheel for aarch64 but none for armv7, so
+# armv7 compiles it from the hash-pinned source and runs the fork's own tests.
+ARG BASE_IMAGE
+ARG WHEEL_STAGE=wheel-aarch64
+
+# ---- aarch64: the publisher's wheel, pinned by hash ---------------------------
+FROM ${BASE_IMAGE} AS wheel-aarch64
+RUN printf '%s\n' 'meteorjson==3.13.0 --hash=sha256:5e2abc17e1140e4710bee5a16b18786efe1aba0f9e39d91483c7e3f625fd1728' > /tmp/req.txt \
+    && pip3 download --no-cache-dir --no-deps --only-binary :all: --require-hashes -r /tmp/req.txt -d /wheels
+
+# ---- armv7: compile from source -------------------------------------------------
+# Pinned: base image digest, Rust version, maturin and the source by hash. The
+# source carries Cargo.lock and every crate (include/cargo); --locked + --offline
+# make the build fail instead of resolving anything else.
+FROM ghcr.io/greenautarky/ga-addon-base-armv7:3.24@sha256:07e76d688b39c7d329691b78cb9a14bc13ba27b7e24fe520b604598829c32aa2 AS wheel-armv7-build
+ENV PIP_BREAK_SYSTEM_PACKAGES=1 PIP_ROOT_USER_ACTION=ignore
+# hadolint ignore=DL3018
+RUN apk add --no-cache python3 py3-pip python3-dev build-base rust=1.96.1-r0 cargo=1.96.1-r0
+RUN printf '%s\n' 'maturin==1.16.0 --hash=sha256:609228d639c5b888dc41364cbd318547a59f027481f53cba85838f46da4b3f02' > /tmp/build.txt \
+    && printf '%s\n' 'meteorjson==3.13.0 --hash=sha256:0e88f4df859e88580cda521e9c84a22260f35cddd94fe9be91b2938e6ba35cdd' > /tmp/src.txt \
+    && pip3 install --no-cache-dir --no-deps --only-binary :all: --require-hashes -r /tmp/build.txt \
+    && MATURIN_PEP517_ARGS="--locked --offline" pip3 wheel --no-cache-dir --no-deps --no-binary :all: \
+        --no-build-isolation --require-hashes -r /tmp/src.txt -w /wheels
+
+# The fork's test suite at the released commit, against the wheel just built.
+# numpy/pendulum/psutil have no armv7 build there; those tests skip themselves.
+FROM wheel-armv7-build AS wheel-armv7
+ADD https://github.com/trailofbits/meteorjson.git#bdfa9aea7d3fc5b83f776465f6f19f447631c641 /src
+RUN pip3 install --no-cache-dir --no-index /wheels/*.whl \
+    && pip3 install --no-cache-dir pytest==9.2.0 faker==40.69.0 python-dateutil==4.0.0 pytz==2026.6 \
+    && mkdir /suite && cp -r /src/test /src/data /src/pyproject.toml /suite/ \
+    && cd /suite && python3 -m pytest -q -rs test > /tmp/suite.log 2>&1 || { tail -60 /tmp/suite.log; exit 1; }; \
+    tail -15 /tmp/suite.log \
+    && passed="$(grep -oE '[0-9]+ passed' /tmp/suite.log | tail -1 | cut -d' ' -f1)" \
+    && [ "${passed:-0}" -ge 500 ] || { echo "FATAL: only '${passed:-0}' tests passed, expected >= 500"; exit 1; }
+
+# hadolint ignore=DL3006
+FROM ${WHEEL_STAGE} AS wheel
+
+# ---- the released image plus the swap -------------------------------------------
+FROM ${BASE_IMAGE}
+ARG BUILD_VERSION
+# name=version this build must end up with. `apk upgrade <names>` instead of
+# `apk add name=version`: the latter would pin them in /etc/apk/world for good.
+# A newer version on the mirror fails the build instead of slipping in.
+ARG PATCHES="busybox=1.37.0-r32 busybox-binsh=1.37.0-r32 ssl_client=1.37.0-r32 \
+ libcrypto3=3.5.10-r0 libssl3=3.5.10-r0 openssl=3.5.10-r0 \
+ dbus-libs=1.16.6-r0 sqlite-libs=3.54.1-r0"
+# armv7 only: there Python is an Alpine package.
+ARG PATCHES_ARCH=""
+RUN set -eu; \
+    apk info -v | sort > /tmp/before; cp /etc/apk/world /tmp/world; \
+    names=""; for p in ${PATCHES} ${PATCHES_ARCH}; do names="${names} ${p%%=*}"; done; \
+    apk upgrade --no-cache ${names}; \
+    for p in ${PATCHES} ${PATCHES_ARCH}; do apk info -v | grep -qxF "${p%%=*}-${p#*=}" || { echo "FATAL: ${p} is not installed"; exit 1; }; done; \
+    apk info -v | sort > /tmp/after; \
+    want="$(echo ${PATCHES} ${PATCHES_ARCH} | wc -w)"; got="$(comm -13 /tmp/before /tmp/after | wc -l)"; \
+    comm -3 /tmp/before /tmp/after; \
+    [ "$got" = "$want" ] || { echo "FATAL: ${got} packages changed, expected ${want}"; exit 1; }; \
+    cmp /tmp/world /etc/apk/world; rm -f /tmp/before /tmp/after /tmp/world
+COPY requirements.txt /usr/src/supervisor/requirements.txt
+COPY supervisor/utils/json.py /usr/src/supervisor/supervisor/utils/json.py
+WORKDIR /usr/src
+RUN --mount=type=bind,from=wheel,source=/wheels,target=/wheels \
+    --mount=type=tmpfs,target=/root/.cache --mount=type=tmpfs,target=/tmp \
+    set -eu; \
+    grep -qx 'SUPERVISOR_VERSION = "2026.10.5.5"' supervisor/supervisor/const.py; \
+    uv pip uninstall orjson; \
+    uv pip install --no-cache --no-index --no-deps --compile-bytecode /wheels/meteorjson-3.13.0-*.whl; \
+    sed -i "s/^SUPERVISOR_VERSION =.*/SUPERVISOR_VERSION = \"${BUILD_VERSION:?}\"/" supervisor/supervisor/const.py; \
+    uv pip install --no-cache --no-deps -e ./supervisor; \
+    python3 -m compileall -q supervisor/supervisor/const.py supervisor/supervisor/utils/json.py
+WORKDIR /

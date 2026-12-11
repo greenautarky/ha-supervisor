@@ -1,9 +1,32 @@
 """test json."""
 
+from importlib.util import find_spec
 import time
 from typing import NamedTuple
 
-from supervisor.utils.json import json_dumps, read_json_file, write_json_file
+from supervisor.utils.json import (
+    json_dumps,
+    json_loads,
+    read_json_file,
+    write_json_file,
+)
+
+
+def test_orjson_not_installed() -> None:
+    """Fail when a dependency pulls in orjson.
+
+    orjson has unpatched vulnerabilities, we use the meteorjson fork. A
+    dependency that requires orjson would bring the vulnerable package back.
+    """
+    assert find_spec("orjson") is None
+
+
+def test_json_loads_key_cache_not_poisonable() -> None:
+    """A parsed document must not change the keys of a later one."""
+    json_loads(b'{"admin":false}')
+    assert json_loads(b'{"group:tkim2bobgfja6gmln7n":true}') == {
+        "group:tkim2bobgfja6gmln7n": True
+    }
 
 
 def test_file_permissions(tmp_path):
